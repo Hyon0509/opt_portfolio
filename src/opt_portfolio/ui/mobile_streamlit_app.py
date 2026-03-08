@@ -1,0 +1,452 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+import sys
+from typing import Dict, List
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+# Allow running from repo root or from this file directly
+SRC_PATH = Path(__file__).resolve().parents[2]
+if str(SRC_PATH) not in sys.path:
+    sys.path.insert(0, str(SRC_PATH))
+
+from opt_portfolio.config import ASSETS
+from opt_portfolio.core.portfolio import Portfolio
+from opt_portfolio.strategies.vaa import VAAStrategy
+from opt_portfolio.strategies.momentum import MomentumAnalyzer
+from opt_portfolio.analysis.backtest import BacktestEngine
+
+
+# -----------------------------
+# Page / theme helpers
+# -----------------------------
+st.set_page_config(
+    page_title="Opt Portfolio Mobile",
+    page_icon="📱",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+
+def inject_mobile_css() -> None:
+    st.markdown(
+        """
+        <style>
+            .main .block-container {
+                max-width: 760px;
+                padding-top: 1rem;
+                padding-bottom: 4rem;
+                padding-left: 0.9rem;
+                padding-right: 0.9rem;
+            }
+            div[data-testid="stMetric"] {
+                border: 1px solid rgba(128,128,128,0.18);
+                border-radius: 14px;
+                padding: 0.75rem 0.9rem;
+                background: rgba(250,250,250,0.45);
+            }
+            .ticker-pill {
+                display: inline-block;
+                padding: 0.2rem 0.55rem;
+                margin: 0.1rem 0.2rem 0.1rem 0;
+                border-radius: 999px;
+                font-size: 0.85rem;
+                border: 1px solid rgba(128,128,128,0.25);
+            }
+            .section-card {
+                border: 1px solid rgba(128,128,128,0.18);
+                border-radius: 16px;
+                padding: 0.9rem 0.95rem;
+                margin-bottom: 0.8rem;
+            }
+            .small-caption {
+                color: #6b7280;
+                font-size: 0.85rem;
+            }
+            h1, h2, h3 {
+                letter-spacing: -0.02em;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+inject_mobile_css()
+
+
+# -----------------------------
+# Session state
+# -----------------------------
+def init_state() -> None:
+    defaults = {
+        "selected_etf": None,
+        "vaa_result": None,
+        "win_probs": None,
+        "forecast_df": None,
+        "backtest_results": None,
+        "rebalancing_result": None,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+init_state()
+
+
+# -----------------------------
+# Utilities
+# -----------------------------
+def metric_card(label: str, value: str, help_text: str | None = None) -> None:
+    st.metric(label=label, value=value, help=help_text)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def get_momentum_history(tickers: List[str], years: int) -> pd.DataFrame:
+    analyzer = MomentumAnalyzer()
+    end_date = date.today()
+    start_date = end_date - timedelta(days=years * 365)
+    return analyzer.calculate_historical_momentum(tickers, start_date, end_date)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def run_backtest_cached(years: int, strategies: tuple[str, ...]):
+    engine = BacktestEngine()
+    return engine.run_vaa_backtest(years=years, strategies=list(strategies))
+
+
+# -----------------------------
+# Header / nav
+# -----------------------------
+st.title("📱 VAA + 영구포트 모바일")
+st.caption("iPhone에서도 쓰기 쉽게 다시 구성한 Streamlit UI")
+
+page = st.segmented_control(
+    "메뉴",
+    options=["홈", "VAA 분석", "리밸런싱", "백테스트", "도움말"],
+    default="홈",
+    selection_mode="single",
+)
+
+
+# -----------------------------
+# Home
+# -----------------------------
+def render_home() -> None:
+    st.markdown('<div class="section-card">', unsafe_allow_html=True)
+    st.subheader("빠른 시작")
+    st.write("1) 먼저 **VAA 분석**에서 이번 달 선택 ETF를 구합니다.")
+    st.write("2) 그 다음 **리밸런싱**에서 현재 보유 수량과 추가 투자금을 입력합니다.")
+    st.write("3) 마지막으로 **백테스트**에서 전략 성과를 확인합니다.")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        selected = st.session_state.selected_etf or "-"
+        metric_card("선택 ETF", selected)
+    with col2:
+        mode = "대기 중"
+        if st.session_state.vaa_result is not None:
+            mode = "방어 모드" if st.session_state.vaa_result.is_defensive else "성장 모드"
+        metric_card("현재 상태", mode)
+
+    st.markdown('<div class="section-card">', unsafe_allow_html=True)
+    st.subheader("기본 자산 구성")
+    pills = ["SPY", "TLT", "GLD", "BIL"]
+    if st.session_state.selected_etf:
+        pills.insert(0, st.session_state.selected_etf)
+    st.markdown("".join([f'<span class="ticker-pill">{x}</span>' for x in pills]), unsafe_allow_html=True)
+    st.caption("기본 구조: 선택 ETF 50% + SPY/TLT/GLD/BIL 각 12.5%")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
+# -----------------------------
+# VAA analysis
+# -----------------------------
+def render_vaa_page() -> None:
+    st.subheader("VAA ETF 선택")
+
+    analysis_date = st.date_input("분석 기준일", value=date.today(), max_value=date.today())
+    show_forecast = st.toggle("승률 보기", value=True)
+
+    if st.button("VAA 분석 실행", type="primary", use_container_width=True):
+        with st.spinner("시장 분석 중..."):
+            try:
+                vaa = VAAStrategy(use_forecasting=True)
+                result = vaa.select(analysis_date)
+                st.session_state.vaa_result = result
+                st.session_state.selected_etf = result.selected_etf
+
+                if show_forecast:
+                    win_probs, forecast_df = vaa.get_win_probabilities(analysis_date)
+                    st.session_state.win_probs = win_probs
+                    st.session_state.forecast_df = forecast_df
+                else:
+                    st.session_state.win_probs = None
+                    st.session_state.forecast_df = None
+            except Exception as e:
+                st.error(f"분석 실패: {e}")
+                return
+
+    result = st.session_state.vaa_result
+    if result is None:
+        st.info("아직 분석 결과가 없습니다. 위 버튼을 눌러 실행하세요.")
+        return
+
+    if result.is_defensive:
+        st.warning("방어 모드: 공격 자산군 중 음의 모멘텀이 감지되었습니다.")
+    else:
+        st.success("성장 모드: 공격 자산군이 전반적으로 양호합니다.")
+
+    st.markdown('<div class="section-card">', unsafe_allow_html=True)
+    st.markdown(f"### 선택 ETF: **{result.selected_etf}**")
+    c1, c2 = st.columns(2)
+    with c1:
+        metric_card("공격 1위", str(result.aggressive_ranking.index[0]) if not result.aggressive_ranking.empty else "-")
+    with c2:
+        metric_card("방어 1위", str(result.protective_ranking.index[0]) if not result.protective_ranking.empty else "-")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    with st.expander("공격 자산 랭킹", expanded=True):
+        if not result.aggressive_ranking.empty:
+            st.dataframe(result.aggressive_ranking.round(2), hide_index=False, use_container_width=True)
+
+    with st.expander("방어 자산 랭킹", expanded=False):
+        if not result.protective_ranking.empty:
+            st.dataframe(result.protective_ranking.round(2), hide_index=False, use_container_width=True)
+
+    if result.strategy_recommendations:
+        rec_data = []
+        for strategy, data in result.strategy_recommendations.items():
+            if "asset" in data:
+                rec_data.append(
+                    {
+                        "전략": strategy,
+                        "추천 자산": data["asset"],
+                        "점수": round(data["score"], 2),
+                    }
+                )
+        if rec_data:
+            with st.expander("전략별 추천", expanded=False):
+                st.dataframe(pd.DataFrame(rec_data), hide_index=True, use_container_width=True)
+
+    if st.session_state.win_probs is not None and len(st.session_state.win_probs) > 0:
+        fig = px.bar(
+            x=st.session_state.win_probs.values * 100,
+            y=st.session_state.win_probs.index,
+            orientation="h",
+            labels={"x": "승률(%)", "y": "자산"},
+            title="다음달 기준 승률",
+        )
+        fig.update_layout(height=320, margin=dict(l=10, r=10, t=50, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("### 모멘텀 히스토리")
+    years = st.select_slider("조회 기간(년)", options=[1, 2, 3, 4, 5], value=2)
+    asset_type = st.radio("자산군", ["공격", "방어"], horizontal=True)
+    tickers = list(ASSETS.AGGRESSIVE_TICKERS) if asset_type == "공격" else list(ASSETS.PROTECTIVE_TICKERS)
+    momentum_df = get_momentum_history(tickers, years)
+
+    if not momentum_df.empty:
+        fig = go.Figure()
+        for ticker in momentum_df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=momentum_df.index,
+                    y=momentum_df[ticker],
+                    mode="lines",
+                    name=ticker,
+                )
+            )
+        fig.add_hline(y=0, line_dash="dash")
+        fig.update_layout(
+            title=f"{asset_type} 자산 모멘텀",
+            height=380,
+            margin=dict(l=10, r=10, t=45, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# -----------------------------
+# Rebalancing
+# -----------------------------
+def render_rebalancing_page() -> None:
+    st.subheader("리밸런싱 계산")
+
+    selected_etf = st.session_state.selected_etf
+    if not selected_etf:
+        st.warning("먼저 VAA 분석 탭에서 선택 ETF를 구하세요.")
+        return
+
+    st.success(f"현재 선택 ETF: {selected_etf}")
+
+    defaults = {
+        selected_etf: 0,
+        "SPY": 0,
+        "TLT": 0,
+        "GLD": 0,
+        "BIL": 0,
+    }
+
+    st.caption("모바일에서는 입력을 세로로 배치하는 편이 더 편합니다.")
+    holdings = {}
+    for ticker, default_value in defaults.items():
+        holdings[ticker] = st.number_input(f"{ticker} 보유 수량", min_value=0, value=default_value, step=1)
+
+    additional_cash = st.number_input("추가 투자금 ($)", min_value=0.0, value=0.0, step=100.0)
+
+    if st.button("리밸런싱 계산", type="primary", use_container_width=True):
+        with st.spinner("현재 가격과 목표 배분을 계산 중..."):
+            try:
+                portfolio = Portfolio.from_dict(holdings)
+                portfolio.update_prices()
+                recommendations = portfolio.calculate_rebalance(selected_etf, additional_cash)
+                st.session_state.rebalancing_result = recommendations
+            except Exception as e:
+                st.error(f"계산 실패: {e}")
+                return
+
+    rec = st.session_state.rebalancing_result
+    if not rec:
+        return
+
+    if "error" in rec:
+        st.error(rec["error"])
+        return
+
+    c1, c2 = st.columns(2)
+    with c1:
+        metric_card("현재 가치", f"${rec['current_value']:,.0f}")
+        metric_card("추가 투자금", f"${rec['additional_cash']:,.0f}")
+    with c2:
+        metric_card("목표 가치", f"${rec['total_target_value']:,.0f}")
+        metric_card("최종 가치", f"${rec['final_portfolio_value']:,.0f}")
+
+    tx_rows = []
+    for ticker, trans in rec.get("transactions", {}).items():
+        if trans["action"] == "SELL":
+            amount = trans.get("proceeds", 0)
+        else:
+            amount = trans.get("cost", 0)
+        tx_rows.append(
+            {
+                "ETF": ticker,
+                "액션": trans["action"],
+                "주식 수": trans["shares"],
+                "가격": round(trans["price"], 2),
+                "금액": round(amount, 2),
+            }
+        )
+
+    st.markdown("### 거래 제안")
+    if tx_rows:
+        tx_df = pd.DataFrame(tx_rows)
+        st.dataframe(tx_df, hide_index=True, use_container_width=True)
+    else:
+        st.success("현재 상태가 이미 목표 배분과 가깝습니다.")
+
+    error_rows = []
+    for ticker, error in rec.get("allocation_errors", {}).items():
+        error_rows.append(
+            {
+                "ETF": ticker,
+                "목표 %": round(error["target_percentage"], 1),
+                "실제 %": round(error["actual_percentage"], 1),
+                "오차 %": round(error["percentage_error"], 1),
+            }
+        )
+    if error_rows:
+        error_df = pd.DataFrame(error_rows)
+        st.markdown("### 최종 배분 오차")
+        st.dataframe(error_df, hide_index=True, use_container_width=True)
+
+        fig = px.bar(error_df, x="ETF", y="오차 %", title="자산별 목표 오차")
+        fig.update_layout(height=320, margin=dict(l=10, r=10, t=45, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# -----------------------------
+# Backtest
+# -----------------------------
+def render_backtest_page() -> None:
+    st.subheader("전략 백테스트")
+
+    years = st.slider("기간(년)", min_value=5, max_value=20, value=15)
+    strategies = st.multiselect(
+        "전략 선택",
+        options=["현재", "1개월 예측", "3개월 예측", "6개월 예측", "모멘텀 변화"],
+        default=["현재", "1개월 예측", "모멘텀 변화"],
+    )
+
+    if st.button("백테스트 실행", type="primary", use_container_width=True):
+        with st.spinner("백테스트 실행 중..."):
+            try:
+                st.session_state.backtest_results = run_backtest_cached(years, tuple(strategies))
+            except Exception as e:
+                st.error(f"백테스트 실패: {e}")
+                return
+
+    results = st.session_state.backtest_results
+    if not results:
+        st.info("전략과 기간을 선택한 뒤 백테스트를 실행하세요.")
+        return
+
+    summary_rows = []
+    for name, result in results.items():
+        summary_rows.append(
+            {
+                "전략": name,
+                "최종 가치": f"${result.final_capital:,.0f}",
+                "CAGR": f"{result.cagr:.1%}",
+                "Sharpe": f"{result.sharpe_ratio:.2f}",
+                "MDD": f"{result.max_drawdown:.1%}",
+                "승률": f"{result.win_rate:.1%}",
+            }
+        )
+    st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
+
+    fig = go.Figure()
+    for name, result in results.items():
+        fig.add_trace(go.Scatter(x=result.equity_curve.index, y=result.equity_curve.values, mode="lines", name=name))
+    fig.update_layout(
+        title="자본곡선 비교",
+        height=420,
+        margin=dict(l=10, r=10, t=45, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+# -----------------------------
+# Help
+# -----------------------------
+def render_help_page() -> None:
+    st.subheader("모바일 UI 변경 포인트")
+    st.write("- 사이드바 중심 구조를 제거하고 상단 메뉴로 변경")
+    st.write("- 입력 폼을 2열보다 세로 배치로 단순화")
+    st.write("- 상세 표는 expander 안으로 넣어 화면을 덜 복잡하게 구성")
+    st.write("- 핵심 결과는 metric 카드로 먼저 보여주도록 정리")
+    st.write("- 차트 높이와 여백을 줄여 iPhone 화면에 맞게 조정")
+    st.caption("이 파일을 기존 streamlit_app.py와 별도로 두고 모바일 전용으로 테스트하면 됩니다.")
+
+
+# -----------------------------
+# Router
+# -----------------------------
+if page == "홈":
+    render_home()
+elif page == "VAA 분석":
+    render_vaa_page()
+elif page == "리밸런싱":
+    render_rebalancing_page()
+elif page == "백테스트":
+    render_backtest_page()
+else:
+    render_help_page()

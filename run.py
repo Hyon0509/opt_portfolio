@@ -6,11 +6,12 @@ VAA (Vigilant Asset Allocation) 전략 기반 포트폴리오 관리 시스템
 동적 VAA 선택 + Sharpe Ratio 기반 비중 최적화 지원
 
 Usage:
-    python run.py              # Interactive menu
-    python run.py --web        # Launch web UI
-    python run.py --cli        # Launch CLI
-    python run.py --backtest   # Run dynamic backtest
-    python run.py --optimize   # Run optimization
+    python run.py                # Interactive menu
+    python run.py --web          # Launch default web UI
+    python run.py --mobile-web   # Launch mobile web UI
+    python run.py --cli          # Launch CLI
+    python run.py --backtest     # Run dynamic backtest
+    python run.py --optimize     # Run optimization
 """
 
 import subprocess
@@ -19,11 +20,31 @@ import argparse
 from pathlib import Path
 
 
-def launch_web_ui():
-    """Launch the Streamlit web interface."""
-    print("\n🌐 Launching Web UI...")
-    app_path = Path(__file__).parent / "src" / "opt_portfolio" / "ui" / "streamlit_app.py"
+BASE_DIR = Path(__file__).parent
+UI_DIR = BASE_DIR / "src" / "opt_portfolio" / "ui"
+DEFAULT_WEB_APP = UI_DIR / "streamlit_app.py"
+MOBILE_WEB_APP = UI_DIR / "mobile_streamlit_app.py"
+
+
+def _launch_streamlit(app_path: Path, label: str) -> None:
+    """Launch a Streamlit app."""
+    if not app_path.exists():
+        print(f"\n❌ {label} file not found: {app_path}")
+        print("먼저 해당 파일이 프로젝트 경로에 존재하는지 확인하세요.")
+        return
+
+    print(f"\n🚀 Launching {label}...")
     subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path)])
+
+
+def launch_web_ui():
+    """Launch the default Streamlit web interface."""
+    _launch_streamlit(DEFAULT_WEB_APP, "Web UI")
+
+
+def launch_mobile_web_ui():
+    """Launch the mobile-optimized Streamlit web interface."""
+    _launch_streamlit(MOBILE_WEB_APP, "Mobile Web UI")
 
 
 def launch_cli():
@@ -193,7 +214,8 @@ def cache_management():
 def main():
     """Main entry point with menu."""
     parser = argparse.ArgumentParser(description="Optimal Portfolio Management System")
-    parser.add_argument("--web", action="store_true", help="Launch web UI")
+    parser.add_argument("--web", action="store_true", help="Launch default web UI")
+    parser.add_argument("--mobile-web", action="store_true", help="Launch mobile optimized web UI")
     parser.add_argument("--cli", action="store_true", help="Launch CLI")
     parser.add_argument("--backtest", action="store_true", help="Run dynamic backtest")
     parser.add_argument("--optimize", action="store_true", help="Run optimization")
@@ -202,7 +224,11 @@ def main():
     if args.web:
         launch_web_ui()
         return
-    
+
+    if args.mobile_web:
+        launch_mobile_web_ui()
+        return
+
     if args.cli:
         launch_cli()
         return
@@ -222,35 +248,38 @@ def main():
     
     while True:
         print("\nChoose an option:")
-        print("1. 🌐 Launch Web UI")
-        print("2. 💻 Launch CLI")
-        print("3. 📊 Quick VAA Analysis")
-        print("4. 📈 Run Dynamic VAA Backtest")
-        print("5. 🔬 Run Optimized Backtest (Sharpe Ratio)")
-        print("6. 📉 Compare VAA Strategies")
-        print("7. 📊 Plot Momentum History")
-        print("8. 💾 Cache Management")
-        print("9. ❌ Exit")
-        
-        choice = input("\nEnter choice (1-9): ").strip()
-        
+        print("1. Launch Web UI")
+        print("2. Launch Mobile Web UI")
+        print("3. Launch CLI")
+        print("4. Quick VAA Analysis")
+        print("5. Run Dynamic VAA Backtest")
+        print("6. Run Optimized Backtest (Sharpe Ratio)")
+        print("7. Compare VAA Strategies")
+        print("8. Plot Momentum History")
+        print("9. Cache Management")
+        print("10. ❌ Exit")
+
+        choice = input("\nEnter choice (1-10): ").strip()
+
         if choice == "1":
             launch_web_ui()
         elif choice == "2":
-            launch_cli()
+            launch_mobile_web_ui()
         elif choice == "3":
-            run_vaa_analysis()
+            launch_cli()
         elif choice == "4":
-            run_dynamic_backtest()
+            run_vaa_analysis()
         elif choice == "5":
-            run_optimized_backtest()
+            run_dynamic_backtest()
         elif choice == "6":
-            run_strategy_comparison()
+            run_optimized_backtest()
         elif choice == "7":
-            plot_momentum()
+            run_strategy_comparison()
         elif choice == "8":
-            cache_management()
+            plot_momentum()
         elif choice == "9":
+            cache_management()
+        elif choice == "10":
             print("\n👋 Goodbye!")
             break
         else:
