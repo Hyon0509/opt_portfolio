@@ -28,14 +28,31 @@ src_path = Path(__file__).parent.parent.parent
 if str(src_path) not in sys.path:
     sys.path.insert(0, str(src_path))
 
-from opt_portfolio.config import ASSETS, ALLOCATION, UI
+from opt_portfolio.config import ASSETS, ALLOCATION, BACKTEST, UI
 from opt_portfolio.core.cache import get_cache
 from opt_portfolio.core.portfolio import Portfolio
 from opt_portfolio.strategies.vaa import VAAStrategy, SelectionResult
 from opt_portfolio.strategies.momentum import MomentumAnalyzer
 from opt_portfolio.strategies.ou_process import OUForecaster
+from opt_portfolio.strategies.inflation_compass import (
+    InflationCompassStrategy,
+    REGIME_ALLOCATIONS,
+)
 from opt_portfolio.analysis.risk import RiskAnalyzer
 from opt_portfolio.analysis.backtest import BacktestEngine
+from opt_portfolio.analysis.comparison import StrategyComparisonBacktest
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def get_inflation_compass_signal(as_of: date):
+    return InflationCompassStrategy().select(as_of)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def run_comparison_cached(start_date: date, end_date: date, transaction_cost: float):
+    return StrategyComparisonBacktest(transaction_cost=transaction_cost).run(
+        start_date, end_date
+    )
 
 
 def init_session_state():
@@ -492,6 +509,219 @@ def render_backtest_page():
         st.plotly_chart(fig, use_container_width=True)
 
 
+def render_strategy_portfolio_page():
+    """Render contribution-aware rebalancing for either supported strategy."""
+    st.header("Portfolio Rebalancing")
+    strategy_name = st.radio(
+        "Strategy", ["VAA", "Inflation Compass"], horizontal=True
+    )
+
+    selected_etf = None
+    if strategy_name == "VAA":
+        selected_etf = st.session_state.selected_etf
+        if not selected_etf:
+            st.warning("Run the VAA analysis first to select the current ETF.")
+            return
+        target_allocations = {
+            "SPY": ALLOCATION.SPY_WEIGHT,
+            "TLT": ALLOCATION.TLT_WEIGHT,
+            "GLD": ALLOCATION.GLD_WEIGHT,
+            "BIL": ALLOCATION.BIL_WEIGHT,
+        }
+        target_allocations[selected_etf] = (
+            target_allocations.get(selected_etf, 0) + ALLOCATION.VAA_SELECTED_WEIGHT
+        )
+        holding_tickers = list(dict.fromkeys(target_allocations))
+        st.success(f"Current VAA selection: {selected_etf}")
+    else:
+        try:
+            signal = get_inflation_compass_signal(date.today())
+        except Exception as exc:
+            st.error(f"Inflation Compass signal failed: {exc}")
+            return
+        target_allocations = signal.target_allocations
+        holding_tickers = sorted(
+            {ticker for allocation in REGIME_ALLOCATIONS.values() for ticker in allocation}
+        )
+        st.success(
+            f"Regime at {signal.as_of.date()}: "
+            f"growth={signal.growth_on}, inflation={signal.inflation_on}"
+        )
+
+    target_df = pd.DataFrame(
+        {
+            "ETF": list(target_allocations),
+            "Target weight": [f"{weight:.1%}" for weight in target_allocations.values()],
+        }
+    )
+    st.dataframe(target_df, hide_index=True, use_container_width=True)
+
+    st.markdown("### Current Holdings")
+    columns = st.columns(2)
+    holdings = {}
+    for index, ticker in enumerate(holding_tickers):
+        with columns[index % 2]:
+            holdings[ticker] = st.number_input(
+                f"{ticker} shares",
+                min_value=0,
+                value=0,
+                step=1,
+                key=f"{strategy_name}_{ticker}_shares",
+            )
+    additional_cash = st.number_input(
+        "Additional cash ($)", min_value=0.0, value=0.0, step=100.0
+    )
+
+    if st.button("Calculate Rebalancing", type="primary", use_container_width=True):
+        with st.spinner("Calculating current prices and target weights..."):
+            portfolio = Portfolio.from_dict(holdings)
+            recommendations = portfolio.calculate_rebalance(
+                selected_etf=selected_etf,
+                additional_cash=additional_cash,
+                target_allocations=target_allocations,
+            )
+            if "error" in recommendations:
+                st.error(recommendations["error"])
+            else:
+                render_rebalancing_results(recommendations)
+
+
+def render_comparison_results(results):
+    """Render comparison metrics and the two shared-path charts."""
+    first_result = next(iter(results.values()))
+    actual_start = first_result.returns.index[0].date()
+    actual_end = first_result.returns.index[-1].date()
+    st.caption(
+        f"Common period: {actual_start} to {actual_end}. "
+        "Costs apply to VAA and Inflation Compass; SPY is gross buy-and-hold."
+    )
+    summary = pd.DataFrame(
+        [
+            {
+                "Strategy": name,
+                "CAGR": result.cagr,
+                "Volatility": result.volatility,
+                "Sharpe ratio": result.sharpe_ratio,
+                "Max drawdown": result.max_drawdown,
+                "End equity ($1 start)": result.end_equity,
+            }
+            for name, result in results.items()
+        ]
+    ).set_index("Strategy")
+    styled = summary.style.format(
+        {
+            "CAGR": "{:.2%}",
+            "Volatility": "{:.2%}",
+            "Sharpe ratio": "{:.2f}",
+            "Max drawdown": "{:.2%}",
+            "End equity ($1 start)": "$" + "{:.2f}",
+        }
+    )
+    st.dataframe(styled, use_container_width=True)
+
+    colors = {"VAA": "#2176AE", "Inflation Compass": "#BB6B2C", "SPY": "#495867"}
+    figure = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.65, 0.35],
+        vertical_spacing=0.08,
+        subplot_titles=("Growth of $1", "Drawdown (%)"),
+    )
+    for name, result in results.items():
+        color = colors[name]
+        figure.add_trace(
+            go.Scatter(
+                x=result.equity_curve.index,
+                y=result.equity_curve,
+                mode="lines",
+                name=name,
+                line={"color": color, "width": 2},
+            ),
+            row=1,
+            col=1,
+        )
+        drawdown = result.equity_curve / result.equity_curve.cummax() - 1
+        figure.add_trace(
+            go.Scatter(
+                x=drawdown.index,
+                y=drawdown * 100,
+                mode="lines",
+                name=name,
+                showlegend=False,
+                fill="tozeroy",
+                fillcolor=f"rgba({int(color[1:3],16)},{int(color[3:5],16)},{int(color[5:7],16)},0.18)",
+                line={"color": color, "width": 1.5},
+            ),
+            row=2,
+            col=1,
+        )
+    figure.update_yaxes(type="log", title_text="$1 growth", row=1, col=1)
+    figure.update_yaxes(title_text="%", row=2, col=1)
+    figure.update_layout(
+        height=700,
+        hovermode="x unified",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.06},
+        margin={"l": 10, "r": 10, "t": 70, "b": 10},
+    )
+    st.plotly_chart(figure, use_container_width=True)
+
+
+def render_strategy_comparison_page():
+    """Render VAA, Inflation Compass, and SPY on a common daily path."""
+    st.header("Strategy Backtest Comparison")
+    minimum = pd.Timestamp(BACKTEST.MIN_START_DATE).date()
+    today = date.today()
+    range_mode = st.radio(
+        "기간 선택 방식",
+        ["기간(년)", "직접 날짜"],
+        horizontal=True,
+        index=0,
+    )
+    if range_mode == "기간(년)":
+        years = st.slider("기간(년)", min_value=5, max_value=20, value=15)
+        start_date = max(minimum, today - timedelta(days=years * 365))
+        end_date = today
+    else:
+        col1, col2 = st.columns(2)
+        with col1:
+            start_date = st.date_input(
+                "시작일",
+                value=max(minimum, today - timedelta(days=15 * 365)),
+                min_value=minimum,
+                max_value=today,
+            )
+        with col2:
+            end_date = st.date_input(
+                "종료일",
+                value=today,
+                min_value=minimum,
+                max_value=today,
+            )
+    cost_pct = st.number_input(
+        "거래비용(%)",
+        min_value=0.0,
+        max_value=5.0,
+        value=BACKTEST.TRANSACTION_COST * 100,
+        step=0.05,
+    )
+    st.caption(f"실제 비교 시작일: {start_date} | 종료일: {end_date}")
+    if st.button("Run Three-Strategy Backtest", type="primary", use_container_width=True):
+        with st.spinner("Loading prices and T5YIE..."):
+            try:
+                st.session_state.comparison_results = run_comparison_cached(
+                    start_date, end_date, cost_pct / 100
+                )
+            except Exception as exc:
+                st.error(f"Backtest failed: {exc}")
+                return
+    results = st.session_state.get("comparison_results")
+    if not results:
+        st.info("Select a period and run the backtest.")
+        return
+    render_comparison_results(results)
+
+
 def render_education_page():
     """Render educational content about the strategies."""
     st.header("🎓 전략 교육")
@@ -571,9 +801,9 @@ def main():
     if page == "📊 VAA 분석":
         render_vaa_page()
     elif page == "💼 포트폴리오 관리":
-        render_portfolio_page()
+        render_strategy_portfolio_page()
     elif page == "📈 전략 백테스트":
-        render_backtest_page()
+        render_strategy_comparison_page()
     elif page == "🎓 전략 교육":
         render_education_page()
     

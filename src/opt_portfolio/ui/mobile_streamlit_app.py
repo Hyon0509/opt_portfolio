@@ -9,17 +9,23 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
 # Allow running from repo root or from this file directly
 SRC_PATH = Path(__file__).resolve().parents[2]
 if str(SRC_PATH) not in sys.path:
     sys.path.insert(0, str(SRC_PATH))
 
-from opt_portfolio.config import ASSETS
+from opt_portfolio.config import ALLOCATION, ASSETS, BACKTEST
 from opt_portfolio.core.portfolio import Portfolio
 from opt_portfolio.strategies.vaa import VAAStrategy
 from opt_portfolio.strategies.momentum import MomentumAnalyzer
+from opt_portfolio.strategies.inflation_compass import (
+    InflationCompassStrategy,
+    REGIME_ALLOCATIONS,
+)
 from opt_portfolio.analysis.backtest import BacktestEngine
+from opt_portfolio.analysis.comparison import StrategyComparisonBacktest
 
 
 # -----------------------------
@@ -119,6 +125,16 @@ def get_momentum_history(tickers: List[str], years: int) -> pd.DataFrame:
 def run_backtest_cached(years: int, strategies: tuple[str, ...]):
     engine = BacktestEngine()
     return engine.run_vaa_backtest(years=years, strategies=list(strategies))
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def run_mobile_comparison_cached(start_date: date, end_date: date, cost: float):
+    return StrategyComparisonBacktest(transaction_cost=cost).run(start_date, end_date)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def get_mobile_inflation_signal(as_of: date):
+    return InflationCompassStrategy().select(as_of)
 
 
 # -----------------------------
@@ -375,6 +391,92 @@ def render_rebalancing_page() -> None:
 # -----------------------------
 # Backtest
 # -----------------------------
+def render_mobile_strategy_rebalancing() -> None:
+    st.subheader("Portfolio Rebalancing")
+    strategy_name = st.segmented_control(
+        "Strategy", ["VAA", "Inflation Compass"], default="VAA",
+        key="mobile_rebalance_strategy",
+    )
+    selected_etf = None
+    if strategy_name == "VAA":
+        selected_etf = st.session_state.selected_etf
+        if not selected_etf:
+            st.warning("Run the VAA analysis first.")
+            return
+        targets = {
+            "SPY": ALLOCATION.SPY_WEIGHT,
+            "TLT": ALLOCATION.TLT_WEIGHT,
+            "GLD": ALLOCATION.GLD_WEIGHT,
+            "BIL": ALLOCATION.BIL_WEIGHT,
+        }
+        targets[selected_etf] = (
+            targets.get(selected_etf, 0) + ALLOCATION.VAA_SELECTED_WEIGHT
+        )
+        holding_tickers = list(targets)
+    else:
+        try:
+            signal = get_mobile_inflation_signal(date.today())
+        except Exception as exc:
+            st.error(f"Inflation Compass signal failed: {exc}")
+            return
+        targets = signal.target_allocations
+        holding_tickers = sorted(
+            {ticker for allocation in REGIME_ALLOCATIONS.values() for ticker in allocation}
+        )
+        st.caption(
+            f"Signal date {signal.as_of.date()} | "
+            f"growth={signal.growth_on}, inflation={signal.inflation_on}"
+        )
+
+    st.dataframe(
+        pd.DataFrame(
+            {"ETF": list(targets), "Target": [f"{value:.1%}" for value in targets.values()]}
+        ),
+        hide_index=True,
+        use_container_width=True,
+    )
+    holdings = {
+        ticker: st.number_input(
+            f"{ticker} shares", min_value=0, value=0, step=1,
+            key=f"mobile_{strategy_name}_{ticker}",
+        )
+        for ticker in holding_tickers
+    }
+    additional_cash = st.number_input(
+        "Additional cash ($)", min_value=0.0, value=0.0, step=100.0,
+        key="mobile_strategy_cash",
+    )
+    if st.button("Calculate Rebalancing", type="primary", use_container_width=True):
+        with st.spinner("Calculating trades..."):
+            portfolio = Portfolio.from_dict(holdings)
+            st.session_state.mobile_strategy_rebalance_result = portfolio.calculate_rebalance(
+                selected_etf=selected_etf,
+                additional_cash=additional_cash,
+                target_allocations=targets,
+            )
+    result = st.session_state.get("mobile_strategy_rebalance_result")
+    if not result:
+        return
+    if "error" in result:
+        st.error(result["error"])
+        return
+    metric_card("Current value", "$" + f"{result['current_value']:,.0f}")
+    metric_card("Additional cash", "$" + f"{result['additional_cash']:,.0f}")
+    rows = [
+        {
+            "ETF": ticker,
+            "Action": transaction["action"],
+            "Shares": transaction["shares"],
+            "Price": transaction["price"],
+        }
+        for ticker, transaction in result["transactions"].items()
+    ]
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    else:
+        st.success("No trades are required.")
+
+
 def render_backtest_page() -> None:
     st.subheader("전략 백테스트")
 
@@ -427,6 +529,115 @@ def render_backtest_page() -> None:
 # -----------------------------
 # Help
 # -----------------------------
+def render_mobile_comparison_page() -> None:
+    st.subheader("Strategy Backtest Comparison")
+    minimum = pd.Timestamp(BACKTEST.MIN_START_DATE).date()
+    today = date.today()
+    range_mode = st.radio(
+        "기간 선택 방식",
+        ["기간(년)", "직접 날짜"],
+        horizontal=True,
+        index=0,
+        key="mobile_comparison_mode",
+    )
+    if range_mode == "기간(년)":
+        years = st.slider("기간(년)", min_value=5, max_value=20, value=15, key="mobile_comparison_years")
+        start_date = max(minimum, today - timedelta(days=years * 365))
+        end_date = today
+    else:
+        col1, col2 = st.columns(2)
+        with col1:
+            start_date = st.date_input(
+                "시작일",
+                value=max(minimum, today - timedelta(days=15 * 365)),
+                min_value=minimum,
+                max_value=today,
+                key="mobile_comparison_start",
+            )
+        with col2:
+            end_date = st.date_input(
+                "종료일",
+                value=today,
+                min_value=minimum,
+                max_value=today,
+                key="mobile_comparison_end",
+            )
+    cost_pct = st.number_input(
+        "거래비용(%)", min_value=0.0, max_value=5.0,
+        value=BACKTEST.TRANSACTION_COST * 100, step=0.05,
+        key="mobile_comparison_cost_pct",
+    )
+    st.caption(f"실제 비교 시작일: {start_date} | 종료일: {end_date}")
+    if st.button("Run Three-Strategy Backtest", type="primary", use_container_width=True):
+        with st.spinner("Running the common daily backtest..."):
+            try:
+                st.session_state.mobile_comparison_results = run_mobile_comparison_cached(
+                    start_date, end_date, cost_pct / 100
+                )
+            except Exception as exc:
+                st.error(f"Backtest failed: {exc}")
+                return
+    results = st.session_state.get("mobile_comparison_results")
+    if not results:
+        st.info("Select a period and run the backtest.")
+        return
+
+    summary = pd.DataFrame(
+        [
+            {
+                "Strategy": name,
+                "CAGR": result.cagr,
+                "Volatility": result.volatility,
+                "Sharpe": result.sharpe_ratio,
+                "MaxDD": result.max_drawdown,
+                "End equity": result.end_equity,
+            }
+            for name, result in results.items()
+        ]
+    ).set_index("Strategy")
+    st.dataframe(
+        summary.style.format(
+            {
+                "CAGR": "{:.2%}", "Volatility": "{:.2%}", "Sharpe": "{:.2f}",
+                "MaxDD": "{:.2%}", "End equity": "$" + "{:.2f}",
+            }
+        ),
+        use_container_width=True,
+    )
+
+    colors = {"VAA": "#2176AE", "Inflation Compass": "#BB6B2C", "SPY": "#495867"}
+    figure = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38],
+        vertical_spacing=0.09, subplot_titles=("Growth of $1", "Drawdown (%)"),
+    )
+    for name, result in results.items():
+        color = colors[name]
+        figure.add_trace(
+            go.Scatter(
+                x=result.equity_curve.index, y=result.equity_curve,
+                name=name, line={"color": color, "width": 2}
+            ),
+            row=1, col=1,
+        )
+        drawdown = result.equity_curve / result.equity_curve.cummax() - 1
+        figure.add_trace(
+            go.Scatter(
+                x=drawdown.index, y=drawdown * 100, name=name,
+                showlegend=False, line={"color": color, "width": 1.3}
+                , fill="tozeroy",
+                fillcolor=f"rgba({int(color[1:3],16)},{int(color[3:5],16)},{int(color[5:7],16)},0.18)",
+            ),
+            row=2, col=1,
+        )
+    figure.update_yaxes(type="log", row=1, col=1)
+    figure.update_layout(
+        height=600, hovermode="x unified",
+        legend={"orientation": "h", "y": 1.12},
+        margin={"l": 5, "r": 5, "t": 75, "b": 5},
+    )
+    st.plotly_chart(figure, use_container_width=True)
+
+
 def render_help_page() -> None:
     st.subheader("모바일 UI 변경 포인트")
     st.write("- 사이드바 중심 구조를 제거하고 상단 메뉴로 변경")
@@ -445,8 +656,8 @@ if page == "홈":
 elif page == "VAA 분석":
     render_vaa_page()
 elif page == "리밸런싱":
-    render_rebalancing_page()
+    render_mobile_strategy_rebalancing()
 elif page == "백테스트":
-    render_backtest_page()
+    render_mobile_comparison_page()
 else:
     render_help_page()

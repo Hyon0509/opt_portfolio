@@ -4,6 +4,7 @@ from .backtest import BacktestEngine, BacktestResult
 from .risk import RiskAnalyzer
 from .performance import PerformanceAnalyzer
 from .optimizer import PortfolioOptimizer, OptimizationResult
+from .comparison import ComparisonResult, StrategyComparisonBacktest
 
 __all__ = [
     "BacktestEngine", 
@@ -11,5 +12,7 @@ __all__ = [
     "RiskAnalyzer", 
     "PerformanceAnalyzer",
     "PortfolioOptimizer",
-    "OptimizationResult"
+    "OptimizationResult",
+    "ComparisonResult",
+    "StrategyComparisonBacktest",
 ]

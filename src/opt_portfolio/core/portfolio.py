@@ -193,7 +193,7 @@ class Portfolio:
     
     def calculate_rebalance(
         self, 
-        selected_etf: str, 
+        selected_etf: Optional[str] = None,
         additional_cash: float = 0.0,
         target_allocations: Optional[Dict[str, float]] = None
     ) -> Dict:
@@ -215,11 +215,24 @@ class Portfolio:
         """
         self.update_prices()
         
-        # Get current prices including selected ETF
+        if target_allocations is not None:
+            if not target_allocations or any(weight < 0 for weight in target_allocations.values()):
+                raise ValueError("Target allocations must contain non-negative weights")
+            if not np.isclose(sum(target_allocations.values()), 1.0):
+                raise ValueError("Target allocation weights must sum to 1.0")
+        elif not selected_etf:
+            raise ValueError("selected_etf is required for the VAA allocation")
+
+        # Get current prices including every current and target holding.
         all_tickers = list(self.positions.keys())
         core_tickers = list(ASSETS.CORE_TICKERS)
-        
-        for ticker in core_tickers + [selected_etf]:
+        target_tickers = (
+            list(target_allocations)
+            if target_allocations is not None
+            else core_tickers + [selected_etf]
+        )
+
+        for ticker in target_tickers:
             if ticker not in all_tickers:
                 all_tickers.append(ticker)
         
@@ -240,19 +253,15 @@ class Portfolio:
         # Define target allocations
         if target_allocations is None:
             target_allocations = {
-                selected_etf: ALLOCATION.VAA_SELECTED_WEIGHT,
                 'SPY': ALLOCATION.SPY_WEIGHT,
                 'TLT': ALLOCATION.TLT_WEIGHT,
                 'GLD': ALLOCATION.GLD_WEIGHT,
                 'BIL': ALLOCATION.BIL_WEIGHT
             }
-            
-            # Remove selected_etf from core if it's there
-            if selected_etf in ['SPY', 'TLT', 'GLD', 'BIL']:
-                core_weight = getattr(ALLOCATION, f'{selected_etf}_WEIGHT')
-                target_allocations[selected_etf] = (
-                    ALLOCATION.VAA_SELECTED_WEIGHT + core_weight
-                )
+            target_allocations[selected_etf] = (
+                target_allocations.get(selected_etf, 0)
+                + ALLOCATION.VAA_SELECTED_WEIGHT
+            )
         
         # Calculate target values and shares
         target_values = {
@@ -386,6 +395,7 @@ class Portfolio:
         
         return {
             'selected_etf': selected_etf,
+            'target_allocations': target_allocations,
             'current_value': current_value,
             'additional_cash': additional_cash,
             'total_target_value': total_target_value,

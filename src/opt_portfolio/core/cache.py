@@ -94,6 +94,71 @@ class DataCache:
                 PRIMARY KEY (ticker, date)
             )
         """)
+
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS macro_data (
+                series_id VARCHAR NOT NULL,
+                date DATE NOT NULL,
+                value DOUBLE NOT NULL,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (series_id, date)
+            )
+        """)
+
+    def get_fred_series(
+        self,
+        series_id: str,
+        start_date: Union[str, datetime],
+        end_date: Union[str, datetime],
+    ) -> pd.Series:
+        """Return a FRED series, refreshing its local cache when needed."""
+        start = pd.to_datetime(start_date)
+        end = pd.to_datetime(end_date)
+        cached = self.conn.execute(
+            """
+            SELECT date, value FROM macro_data
+            WHERE series_id = ? AND date BETWEEN ? AND ?
+            ORDER BY date
+            """,
+            [series_id, start.date(), end.date()],
+        ).df()
+
+        coverage = self.conn.execute(
+            "SELECT MIN(date) AS first_date, MAX(date) AS last_date FROM macro_data WHERE series_id = ?",
+            [series_id],
+        ).df()
+        first = pd.to_datetime(coverage.iloc[0]["first_date"])
+        last = pd.to_datetime(coverage.iloc[0]["last_date"])
+        needs_refresh = pd.isna(first) or pd.isna(last) or start < first or end > last
+
+        if needs_refresh:
+            url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+            fred = pd.read_csv(url, na_values=".")
+            fred.columns = ["date", "value"]
+            fred["date"] = pd.to_datetime(fred["date"], errors="coerce").dt.date
+            fred["value"] = pd.to_numeric(fred["value"], errors="coerce")
+            fred = fred.dropna()
+            fred["series_id"] = series_id
+            self.conn.execute("""
+                INSERT OR REPLACE INTO macro_data (series_id, date, value, last_updated)
+                SELECT series_id, date, value, CURRENT_TIMESTAMP FROM fred
+            """)
+            self.conn.commit()
+            cached = self.conn.execute(
+                """
+                SELECT date, value FROM macro_data
+                WHERE series_id = ? AND date BETWEEN ? AND ?
+                ORDER BY date
+                """,
+                [series_id, start.date(), end.date()],
+            ).df()
+
+        if cached.empty:
+            return pd.Series(dtype=float, name=series_id)
+        series = cached.set_index("date")["value"]
+        series.index = pd.to_datetime(series.index)
+        series.name = series_id
+        return series
     
     def get_data(
         self, 

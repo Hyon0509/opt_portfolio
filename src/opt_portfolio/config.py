@@ -211,6 +211,7 @@ class BacktestConfig:
     """
     DEFAULT_YEARS: int = 15
     INITIAL_CAPITAL: float = 10000.0
+    MIN_START_DATE: str = "2003-03-31"
     REBALANCE_FREQUENCY: str = "monthly"  # 'daily', 'weekly', 'monthly'
     TRANSACTION_COST: float = 0.001  # 0.1% 거래비용 (ETF 평균)
     
