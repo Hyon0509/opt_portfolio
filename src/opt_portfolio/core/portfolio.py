@@ -213,8 +213,8 @@ class Portfolio:
         Returns:
             Dictionary with rebalancing recommendations
         """
-        self.update_prices()
-        
+        # Fetch all current and target holdings once below. Calling update_prices()
+        # here would issue a second network request for the existing holdings.
         if target_allocations is not None:
             if not target_allocations or any(weight < 0 for weight in target_allocations.values()):
                 raise ValueError("Target allocations must contain non-negative weights")

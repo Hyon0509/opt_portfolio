@@ -24,6 +24,73 @@ REGIME_ALLOCATIONS = {
     (False, True): {"XLU": 1.0},
     (False, False): {"XLP": 0.5, "IEF": 0.5},
 }
+RETIREMENT_PENSION_STRATEGY_NAME = "Inflation Compass (퇴직연금)"
+RETIREMENT_PENSION_BENCHMARK_NAME = "KODEX 미국S&P500 70/30"
+RETIREMENT_PENSION_LONG_TERM_STRATEGY_NAME = "Inflation Compass (퇴직연금 장기 검증)"
+RETIREMENT_PENSION_LONG_TERM_BENCHMARK_NAME = "SPY / IEF 70/30"
+RETIREMENT_PENSION_BENCHMARK_ETF = {
+    "ticker": "379800.KS",
+    "code": "379800",
+    "name": "KODEX 미국S&P500",
+}
+# Retirement-pension proxies. Keys are yfinance-compatible KRX symbols.
+RETIREMENT_PENSION_ETFS = {
+    "XLK": {"ticker": "463680.KS", "code": "463680", "name": "KODEX 미국S&P500테크놀로지"},
+    "XLU": {"ticker": "463640.KS", "code": "463640", "name": "KODEX 미국S&P500유틸리티"},
+    "XLE": {"ticker": "218420.KS", "code": "218420", "name": "KODEX 미국S&P500에너지(합성)"},
+    "XLP": {"ticker": "453630.KS", "code": "453630", "name": "KODEX 미국S&P500필수소비재"},
+    "IEF": {"ticker": "0091C0.KS", "code": "0091C0", "name": "KODEX 미국10년국채액티브(H)"},
+}
+RETIREMENT_PENSION_REGIME_ALLOCATIONS = {}
+for regime, allocation in REGIME_ALLOCATIONS.items():
+    if regime == (False, False):
+        # XLP + IEF is already the requested 50% / 50% defensive mix.
+        pension_allocation = {
+            RETIREMENT_PENSION_ETFS[source]["ticker"]: weight
+            for source, weight in allocation.items()
+        }
+    else:
+        risky_source, risky_weight = next(iter(allocation.items()))
+        pension_allocation = {
+            RETIREMENT_PENSION_ETFS[risky_source]["ticker"]: risky_weight * 0.7,
+            RETIREMENT_PENSION_ETFS["IEF"]["ticker"]: 0.3,
+        }
+    RETIREMENT_PENSION_REGIME_ALLOCATIONS[regime] = pension_allocation
+
+# Long-horizon validation uses the original US ETFs while preserving the
+# retirement-pension risky/safe allocation constraint.
+RETIREMENT_PENSION_LONG_TERM_REGIME_ALLOCATIONS = {
+    (True, True): {"XLE": 0.7, "IEF": 0.3},
+    (True, False): {"XLK": 0.7, "IEF": 0.3},
+    (False, True): {"XLU": 0.7, "IEF": 0.3},
+    (False, False): {"XLP": 0.5, "IEF": 0.5},
+}
+
+
+def retirement_pension_label(ticker: str) -> str:
+    """Return the domestic ETF display name for a pension ticker or source key."""
+    if ticker in {
+        RETIREMENT_PENSION_BENCHMARK_ETF["ticker"],
+        RETIREMENT_PENSION_BENCHMARK_ETF["code"],
+    }:
+        return RETIREMENT_PENSION_BENCHMARK_ETF["name"]
+    for source, item in RETIREMENT_PENSION_ETFS.items():
+        if ticker in {source, item["code"], item["ticker"]}:
+            return item["name"]
+    return ticker
+
+
+def retirement_pension_backtest_tickers() -> list[str]:
+    """Return every domestic ETF required for pension-only comparison."""
+    return [RETIREMENT_PENSION_BENCHMARK_ETF["ticker"], *[item["ticker"] for item in RETIREMENT_PENSION_ETFS.values()]]
+
+
+def retirement_pension_allocations(regime: Tuple[bool, bool]) -> Dict[str, float]:
+    """Return Inflation Compass weights subject to the 70% risky limit."""
+    try:
+        return dict(RETIREMENT_PENSION_REGIME_ALLOCATIONS[regime])
+    except KeyError as exc:
+        raise ValueError(f"Unknown Inflation Compass regime: {regime}") from exc
 
 
 @dataclass(frozen=True)
@@ -98,7 +165,10 @@ class InflationCompassStrategy:
     def __init__(self, cache: Optional[DataCache] = None):
         self.cache = cache or get_cache()
 
-    def select(self, as_of: Optional[date] = None) -> InflationCompassSignal:
+    def select(self, as_of: Optional[date] = None, profile: str = "default") -> InflationCompassSignal:
+        if profile not in {"default", "retirement_pension"}:
+            raise ValueError(f"Unknown Inflation Compass profile: {profile}")
+
         end = pd.Timestamp(as_of or date.today())
         fetch_start = max(
             pd.Timestamp(BACKTEST.MIN_START_DATE), end - pd.DateOffset(years=2)
@@ -118,5 +188,6 @@ class InflationCompassStrategy:
             as_of=signal_date,
             growth_on=growth_on,
             inflation_on=inflation_on,
-            target_allocations=dict(REGIME_ALLOCATIONS[(growth_on, inflation_on)]),
+            target_allocations=dict(retirement_pension_allocations((growth_on, inflation_on))
+                                    if profile == "retirement_pension" else REGIME_ALLOCATIONS[(growth_on, inflation_on)]),
         )

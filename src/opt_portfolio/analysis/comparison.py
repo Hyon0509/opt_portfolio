@@ -15,6 +15,15 @@ from ..strategies.inflation_compass import (
     REGIME_ALLOCATIONS,
     compute_inflation_compass_signals,
     month_end_dates,
+    RETIREMENT_PENSION_BENCHMARK_ETF,
+    RETIREMENT_PENSION_BENCHMARK_NAME,
+    RETIREMENT_PENSION_ETFS,
+    RETIREMENT_PENSION_LONG_TERM_BENCHMARK_NAME,
+    RETIREMENT_PENSION_LONG_TERM_REGIME_ALLOCATIONS,
+    RETIREMENT_PENSION_LONG_TERM_STRATEGY_NAME,
+    RETIREMENT_PENSION_REGIME_ALLOCATIONS,
+    RETIREMENT_PENSION_STRATEGY_NAME,
+    retirement_pension_backtest_tickers,
 )
 from ..strategies.momentum import MomentumAnalyzer
 
@@ -113,6 +122,215 @@ class StrategyComparisonBacktest:
             for name in common.columns
         }
 
+    def get_retirement_pension_data_window(self, end_date=None, prices=None):
+        """Return the common price window for every domestic pension ETF."""
+        end = pd.Timestamp(end_date or pd.Timestamp.today()).normalize()
+        minimum = pd.Timestamp(BACKTEST.MIN_START_DATE)
+        tickers = retirement_pension_backtest_tickers()
+
+        if prices is None:
+            cache = self.cache or get_cache()
+            prices = cache.get_incremental_data(tickers, minimum, end)
+        if prices.empty:
+            raise ValueError("No pension ETF price data is available")
+
+        prices = prices.sort_index().loc[:end]
+        missing = sorted(set(tickers) - set(prices.columns))
+        if missing:
+            raise ValueError(f"Missing pension ETF prices: {', '.join(missing)}")
+
+        first_dates = prices.loc[:, tickers].apply(lambda series: series.dropna().index.min())
+        last_dates = prices.loc[:, tickers].apply(lambda series: series.dropna().index.max())
+        unavailable = first_dates[first_dates.isna()].index.tolist()
+        if unavailable:
+            raise ValueError(f"Unavailable pension ETF prices: {', '.join(unavailable)}")
+
+        window_start = pd.Timestamp(first_dates.max()).normalize()
+        window_end = pd.Timestamp(last_dates.min()).normalize()
+        if window_end <= window_start:
+            raise ValueError("Pension ETF prices do not have an overlapping date range")
+        return window_start, window_end
+
+    def run_retirement_pension(self, start_date, end_date=None, prices=None, t5yie=None):
+        """Compare pension Inflation Compass with a domestic 70/30 benchmark."""
+        start = pd.Timestamp(start_date).normalize()
+        end = pd.Timestamp(end_date or pd.Timestamp.today()).normalize()
+        minimum = pd.Timestamp(BACKTEST.MIN_START_DATE)
+        if start < minimum:
+            raise ValueError(f"Backtest start date cannot be before {BACKTEST.MIN_START_DATE}")
+        if end <= start:
+            raise ValueError("Backtest end date must be after the start date")
+
+        pension_tickers = [item["ticker"] for item in RETIREMENT_PENSION_ETFS.values()]
+        benchmark_ticker = RETIREMENT_PENSION_BENCHMARK_ETF["ticker"]
+        fetch_start = start - pd.DateOffset(days=400)
+
+        if prices is None:
+            cache = self.cache or get_cache()
+            prices = cache.get_incremental_data(
+                list(INFLATION_COMPASS_TICKERS) + [benchmark_ticker] + pension_tickers,
+                fetch_start,
+                end,
+            )
+        if prices.empty:
+            raise ValueError("No market price data is available")
+
+        prices = prices.sort_index().loc[:end]
+        required = list(INFLATION_COMPASS_TICKERS) + pension_tickers + [benchmark_ticker]
+        missing = sorted(set(required) - set(prices.columns))
+        if missing:
+            raise ValueError(f"Missing pension backtest prices: {', '.join(missing)}")
+
+        pension_start, pension_end = self.get_retirement_pension_data_window(end, prices=prices)
+        start = max(start, pension_start)
+        end = min(end, pension_end)
+        if end <= start:
+            raise ValueError(
+                "The selected period is outside the common pension ETF data window "
+                f"({pension_start.date()} to {pension_end.date()})"
+            )
+
+        if t5yie is None:
+            cache = self.cache or get_cache()
+            t5yie = cache.get_fred_series("T5YIE", minimum, end)
+        if t5yie.empty:
+            raise ValueError("T5YIE data is unavailable")
+
+        signal_prices = prices.loc[:, list(INFLATION_COMPASS_TICKERS)].dropna()
+        signals, _ = compute_inflation_compass_signals(signal_prices, t5yie)
+        if signals.empty:
+            raise ValueError("Inflation Compass signals are unavailable for the selected period")
+
+        pension_prices = prices.loc[:, pension_tickers + [benchmark_ticker]].dropna(how="all")
+        pension_returns = pension_prices.pct_change(fill_method=None)
+        ic_positions = self._clip_positions(
+            self._build_inflation_positions(signals, RETIREMENT_PENSION_REGIME_ALLOCATIONS),
+            start,
+            end,
+        )
+        safe = RETIREMENT_PENSION_ETFS["IEF"]["ticker"]
+        benchmark_positions = self._clip_positions(
+            self._build_fixed_positions(
+                pension_returns[[benchmark_ticker, safe]].dropna().index,
+                {benchmark_ticker: 0.7, safe: 0.3},
+            ),
+            start,
+            end,
+        )
+        ic_returns, ic_transactions = self._simulate_positions(ic_positions, pension_returns)
+        benchmark_returns, benchmark_transactions = self._simulate_positions(benchmark_positions, pension_returns)
+        common = pd.concat(
+            {
+                RETIREMENT_PENSION_STRATEGY_NAME: ic_returns,
+                RETIREMENT_PENSION_BENCHMARK_NAME: benchmark_returns,
+            },
+            axis=1,
+            join="inner",
+        ).loc[start:end].dropna()
+
+        if common.empty:
+            raise ValueError(
+                "The pension strategies have no common calculable backtest period "
+                f"inside {pension_start.date()} to {pension_end.date()}"
+            )
+        common.iloc[0] = 0.0
+        transactions = {
+            RETIREMENT_PENSION_STRATEGY_NAME: ic_transactions,
+            RETIREMENT_PENSION_BENCHMARK_NAME: benchmark_transactions,
+        }
+
+        return {name: self._build_result(name, common[name], transactions[name]) for name in common.columns}
+
+
+    def run_retirement_pension_long_term(
+        self, start_date, end_date=None, prices=None, t5yie=None
+    ):
+        """Validate the retirement-pension allocation with long-lived US ETFs."""
+        start = pd.Timestamp(start_date).normalize()
+        end = pd.Timestamp(end_date or pd.Timestamp.today()).normalize()
+        minimum = pd.Timestamp(BACKTEST.MIN_START_DATE)
+        if start < minimum:
+            raise ValueError(f"Backtest start date cannot be before {BACKTEST.MIN_START_DATE}")
+        if end <= start:
+            raise ValueError("Backtest end date must be after the start date")
+
+        required = list(INFLATION_COMPASS_TICKERS)
+        fetch_start = start - pd.DateOffset(days=400)
+        if prices is None:
+            cache = self.cache or get_cache()
+            prices = cache.get_incremental_data(required, fetch_start, end)
+        if prices.empty:
+            raise ValueError("No market price data is available")
+
+        prices = prices.sort_index().loc[:end]
+        missing = sorted(set(required) - set(prices.columns))
+        if missing:
+            raise ValueError(f"Missing long-term pension backtest prices: {', '.join(missing)}")
+
+        if t5yie is None:
+            cache = self.cache or get_cache()
+            t5yie = cache.get_fred_series("T5YIE", minimum, end)
+        if t5yie.empty:
+            raise ValueError("T5YIE data is unavailable")
+
+        signal_prices = prices.loc[:, required].dropna()
+        signals, _ = compute_inflation_compass_signals(signal_prices, t5yie)
+        if signals.empty:
+            raise ValueError("Inflation Compass signals are unavailable for the selected period")
+
+        asset_returns = prices.loc[:, required].pct_change(fill_method=None)
+        ic_positions = self._clip_positions(
+            self._build_inflation_positions(
+                signals, RETIREMENT_PENSION_LONG_TERM_REGIME_ALLOCATIONS
+            ),
+            start,
+            end,
+        )
+        benchmark_positions = self._clip_positions(
+            self._build_fixed_positions(
+                asset_returns[["SPY", "IEF"]].dropna().index,
+                {"SPY": 0.7, "IEF": 0.3},
+            ),
+            start,
+            end,
+        )
+        ic_returns, ic_transactions = self._simulate_positions(ic_positions, asset_returns)
+        benchmark_returns, benchmark_transactions = self._simulate_positions(
+            benchmark_positions, asset_returns
+        )
+        common = pd.concat(
+            {
+                RETIREMENT_PENSION_LONG_TERM_STRATEGY_NAME: ic_returns,
+                RETIREMENT_PENSION_LONG_TERM_BENCHMARK_NAME: benchmark_returns,
+            },
+            axis=1,
+            join="inner",
+        ).loc[start:end].dropna()
+        if common.empty:
+            raise ValueError("The long-term pension strategies have no common calculable backtest period")
+        common.iloc[0] = 0.0
+        transactions = {
+            RETIREMENT_PENSION_LONG_TERM_STRATEGY_NAME: ic_transactions,
+            RETIREMENT_PENSION_LONG_TERM_BENCHMARK_NAME: benchmark_transactions,
+        }
+        return {
+            name: self._build_result(name, common[name], transactions[name])
+            for name in common.columns
+        }
+
+    @staticmethod
+    def _clip_positions(positions, start, end):
+        return [
+            (decision, period_end, weights)
+            for decision, period_end, weights in positions
+            if period_end >= start and decision <= end
+        ]
+
+    @staticmethod
+    def _build_fixed_positions(index, weights):
+        ends = month_end_dates(index)
+        return [(decision, period_end, dict(weights)) for decision, period_end in zip(ends[:-1], ends[1:])]
+
     def _build_vaa_positions(
         self,
         prices: pd.DataFrame,
@@ -140,14 +358,16 @@ class StrategyComparisonBacktest:
     @staticmethod
     def _build_inflation_positions(
         signals: pd.DataFrame,
+        allocations: Optional[Dict[Tuple[bool, bool], Dict[str, float]]] = None,
     ) -> List[Tuple[pd.Timestamp, pd.Timestamp, Dict[str, float]]]:
+        allocations = allocations or REGIME_ALLOCATIONS
         ends = month_end_dates(signals.index)
         positions = []
         for decision_date, period_end in zip(ends[:-1], ends[1:]):
             row = signals.loc[decision_date]
             regime = bool(row["growth_on"]), bool(row["inflation_on"])
             positions.append(
-                (decision_date, period_end, dict(REGIME_ALLOCATIONS[regime]))
+                (decision_date, period_end, dict(allocations[regime]))
             )
         return positions
 

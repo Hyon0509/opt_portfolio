@@ -23,6 +23,9 @@ from opt_portfolio.strategies.momentum import MomentumAnalyzer
 from opt_portfolio.strategies.inflation_compass import (
     InflationCompassStrategy,
     REGIME_ALLOCATIONS,
+    RETIREMENT_PENSION_STRATEGY_NAME,
+    RETIREMENT_PENSION_REGIME_ALLOCATIONS,
+    retirement_pension_label,
 )
 from opt_portfolio.analysis.backtest import BacktestEngine
 from opt_portfolio.analysis.comparison import StrategyComparisonBacktest
@@ -131,10 +134,26 @@ def run_backtest_cached(years: int, strategies: tuple[str, ...]):
 def run_mobile_comparison_cached(start_date: date, end_date: date, cost: float):
     return StrategyComparisonBacktest(transaction_cost=cost).run(start_date, end_date)
 
+@st.cache_data(show_spinner=False, ttl=3600)
+def run_mobile_pension_comparison_cached(start_date: date, end_date: date, cost: float):
+    return StrategyComparisonBacktest(transaction_cost=cost).run_retirement_pension(start_date, end_date)
 
 @st.cache_data(show_spinner=False, ttl=3600)
-def get_mobile_inflation_signal(as_of: date):
-    return InflationCompassStrategy().select(as_of)
+def run_mobile_pension_long_term_comparison_cached(start_date: date, end_date: date, cost: float):
+    return StrategyComparisonBacktest(transaction_cost=cost).run_retirement_pension_long_term(
+        start_date, end_date
+    )
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def get_mobile_pension_backtest_window_cached(end_date: date):
+    start, end = StrategyComparisonBacktest().get_retirement_pension_data_window(end_date)
+    return start.date(), end.date()
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def get_mobile_inflation_signal(as_of: date, profile: str = "default"):
+    return InflationCompassStrategy().select(as_of, profile=profile)
 
 
 # -----------------------------
@@ -394,10 +413,11 @@ def render_rebalancing_page() -> None:
 def render_mobile_strategy_rebalancing() -> None:
     st.subheader("Portfolio Rebalancing")
     strategy_name = st.segmented_control(
-        "Strategy", ["VAA", "Inflation Compass"], default="VAA",
+        "Strategy", ["VAA", "Inflation Compass", "Inflation Compass (퇴직연금)"], default="VAA",
         key="mobile_rebalance_strategy",
     )
     selected_etf = None
+    pension_profile = False
     if strategy_name == "VAA":
         selected_etf = st.session_state.selected_etf
         if not selected_etf:
@@ -414,15 +434,17 @@ def render_mobile_strategy_rebalancing() -> None:
         )
         holding_tickers = list(targets)
     else:
+        pension_profile = strategy_name == RETIREMENT_PENSION_STRATEGY_NAME
         try:
-            signal = get_mobile_inflation_signal(date.today())
+            signal = get_mobile_inflation_signal(
+                date.today(), profile="retirement_pension" if pension_profile else "default"
+            )
         except Exception as exc:
             st.error(f"Inflation Compass signal failed: {exc}")
             return
         targets = signal.target_allocations
-        holding_tickers = sorted(
-            {ticker for allocation in REGIME_ALLOCATIONS.values() for ticker in allocation}
-        )
+        allocation_map = RETIREMENT_PENSION_REGIME_ALLOCATIONS if pension_profile else REGIME_ALLOCATIONS
+        holding_tickers = sorted({ticker for allocation in allocation_map.values() for ticker in allocation})
         st.caption(
             f"Signal date {signal.as_of.date()} | "
             f"growth={signal.growth_on}, inflation={signal.inflation_on}"
@@ -430,20 +452,24 @@ def render_mobile_strategy_rebalancing() -> None:
 
     st.dataframe(
         pd.DataFrame(
-            {"ETF": list(targets), "Target": [f"{value:.1%}" for value in targets.values()]}
+            {"ETF": [retirement_pension_label(ticker) if pension_profile else ticker for ticker in targets],
+                "Ticker": list(targets), "Target": [f"{value:.1%}" for value in targets.values()]}
         ),
         hide_index=True,
         use_container_width=True,
     )
     holdings = {
         ticker: st.number_input(
-            f"{ticker} shares", min_value=0, value=0, step=1,
+            f"{retirement_pension_label(ticker)} ({ticker}) shares" if pension_profile else f"{ticker} shares", min_value=0, value=0, step=1,
             key=f"mobile_{strategy_name}_{ticker}",
         )
         for ticker in holding_tickers
     }
     additional_cash = st.number_input(
-        "Additional cash ($)", min_value=0.0, value=0.0, step=100.0,
+        "Additional cash (원)" if pension_profile else "Additional cash ($)",
+        min_value=0.0,
+        value=0.0,
+        step=10000.0 if pension_profile else 100.0,
         key="mobile_strategy_cash",
     )
     if st.button("Calculate Rebalancing", type="primary", use_container_width=True):
@@ -460,14 +486,17 @@ def render_mobile_strategy_rebalancing() -> None:
     if "error" in result:
         st.error(result["error"])
         return
-    metric_card("Current value", "$" + f"{result['current_value']:,.0f}")
-    metric_card("Additional cash", "$" + f"{result['additional_cash']:,.0f}")
+    currency = "₩" if pension_profile else "$"
+    metric_card("Current value", currency + f"{result['current_value']:,.0f}")
+    metric_card("Additional cash", currency + f"{result['additional_cash']:,.0f}")
+    display_ticker = retirement_pension_label if pension_profile else lambda ticker: ticker
     rows = [
         {
-            "ETF": ticker,
+            "ETF": display_ticker(ticker),
+            "Ticker": ticker,
             "Action": transaction["action"],
             "Shares": transaction["shares"],
-            "Price": transaction["price"],
+            "Price": f"{currency}{transaction['price']:,.2f}",
         }
         for ticker, transaction in result["transactions"].items()
     ]
@@ -531,8 +560,38 @@ def render_backtest_page() -> None:
 # -----------------------------
 def render_mobile_comparison_page() -> None:
     st.subheader("Strategy Backtest Comparison")
+    comparison_group = st.radio(
+        "비교 그룹",
+        ["전체 전략", "퇴직연금 장기 검증 (미국 ETF)", "퇴직연금 실전 (국내 ETF)"],
+        horizontal=True,
+        key="mobile_comparison_group",
+    )
+    is_long_term_pension = comparison_group == "퇴직연금 장기 검증 (미국 ETF)"
+    is_domestic_pension = comparison_group == "퇴직연금 실전 (국내 ETF)"
     minimum = pd.Timestamp(BACKTEST.MIN_START_DATE).date()
     today = date.today()
+
+    if is_domestic_pension:
+        try:
+            pension_minimum, pension_maximum = get_mobile_pension_backtest_window_cached(today)
+        except Exception as exc:
+            st.error(f"퇴직연금 ETF 공통 데이터 기간을 확인하지 못했습니다: {exc}")
+            return
+        minimum = max(minimum, pension_minimum)
+        today = min(today, pension_maximum)
+        st.caption(f"퇴직연금 공통 ETF 데이터 기간: {minimum} ~ {today}")
+    elif is_long_term_pension:
+        st.caption(f"미국 ETF 장기 검증 최소 시작일: {minimum} (T5YIE 기준)")
+    else:
+        st.caption(f"전체 전략 최소 시작일: {minimum}")
+
+    if today <= minimum:
+        st.error("선택 가능한 백테스트 기간이 충분하지 않습니다.")
+        return
+
+    available_years = max(1, int((today - minimum).days // 365))
+    max_years = min(20, available_years)
+    default_years = min(15, max_years)
     range_mode = st.radio(
         "기간 선택 방식",
         ["기간(년)", "직접 날짜"],
@@ -541,15 +600,26 @@ def render_mobile_comparison_page() -> None:
         key="mobile_comparison_mode",
     )
     if range_mode == "기간(년)":
-        years = st.slider("기간(년)", min_value=5, max_value=20, value=15, key="mobile_comparison_years")
+        if max_years == 1:
+            st.info("선택 가능한 기간은 1년 이하입니다.")
+            years = 1
+        else:
+            years = st.slider(
+                "기간(년)",
+                min_value=1,
+                max_value=max_years,
+                value=default_years,
+                key="mobile_comparison_years",
+            )
         start_date = max(minimum, today - timedelta(days=years * 365))
         end_date = today
     else:
         col1, col2 = st.columns(2)
+        default_start = max(minimum, today - timedelta(days=default_years * 365))
         with col1:
             start_date = st.date_input(
                 "시작일",
-                value=max(minimum, today - timedelta(days=15 * 365)),
+                value=default_start,
                 min_value=minimum,
                 max_value=today,
                 key="mobile_comparison_start",
@@ -568,17 +638,23 @@ def render_mobile_comparison_page() -> None:
         key="mobile_comparison_cost_pct",
     )
     st.caption(f"실제 비교 시작일: {start_date} | 종료일: {end_date}")
-    if st.button("Run Three-Strategy Backtest", type="primary", use_container_width=True):
+    if st.button("Run Backtest", type="primary", use_container_width=True):
         with st.spinner("Running the common daily backtest..."):
             try:
-                st.session_state.mobile_comparison_results = run_mobile_comparison_cached(
+                runner = (
+                    run_mobile_pension_comparison_cached if is_domestic_pension
+                    else run_mobile_pension_long_term_comparison_cached if is_long_term_pension
+                    else run_mobile_comparison_cached
+                )
+                st.session_state.mobile_comparison_results = runner(
                     start_date, end_date, cost_pct / 100
                 )
+                st.session_state.mobile_comparison_group_result = comparison_group
             except Exception as exc:
                 st.error(f"Backtest failed: {exc}")
                 return
     results = st.session_state.get("mobile_comparison_results")
-    if not results:
+    if not results or st.session_state.get("mobile_comparison_group_result") != comparison_group:
         st.info("Select a period and run the backtest.")
         return
 
@@ -595,23 +671,26 @@ def render_mobile_comparison_page() -> None:
             for name, result in results.items()
         ]
     ).set_index("Strategy")
+    domestic_pension_comparison = "KODEX 미국S&P500 70/30" in results
+    end_equity_prefix = "₩" if domestic_pension_comparison else "$"
     st.dataframe(
         summary.style.format(
             {
                 "CAGR": "{:.2%}", "Volatility": "{:.2%}", "Sharpe": "{:.2f}",
-                "MaxDD": "{:.2%}", "End equity": "$" + "{:.2f}",
+                "MaxDD": "{:.2%}", "End equity": end_equity_prefix + "{:.2f}",
             }
         ),
         use_container_width=True,
     )
 
-    colors = {"VAA": "#2176AE", "Inflation Compass": "#BB6B2C", "SPY": "#495867"}
+    colors = {"VAA": "#2176AE", "Inflation Compass": "#BB6B2C", "SPY": "#495867", "Inflation Compass (퇴직연금)": "#BB6B2C", "KODEX 미국S&P500 70/30": "#495867"}
     figure = make_subplots(
         rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38],
-        vertical_spacing=0.09, subplot_titles=("Growth of $1", "Drawdown (%)"),
+        vertical_spacing=0.09,
+        subplot_titles=("Growth of 1원" if domestic_pension_comparison else "Growth of $1", "Drawdown (%)"),
     )
     for name, result in results.items():
-        color = colors[name]
+        color = colors.get(name, "#BB6B2C" if "Inflation Compass" in name else "#495867")
         figure.add_trace(
             go.Scatter(
                 x=result.equity_curve.index, y=result.equity_curve,
