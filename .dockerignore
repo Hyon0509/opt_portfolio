@@ -1,0 +1,14 @@
+.git
+.gitignore
+.cache/
+.venv
+__pycache__/
+**/__pycache__/
+*.py[oc]
+*.egg-info
+build/
+dist/
+wheels/
+tests/
+*.png
+README.md

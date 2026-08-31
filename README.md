@@ -365,6 +365,29 @@ python run.py --cli
 python run.py
 ```
 
+### Docker 실행
+
+```bash
+docker compose up -d --build
+```
+
+브라우저에서 http://localhost:9501 접속 (nginx 리버스 프록시 → Streamlit).
+DuckDB 캐시는 `portfolio_data` 볼륨에 저장됩니다.
+
+### NAS 배포 (Synology)
+
+NAS에 리포지토리를 clone해 두고 SSH에서 `scripts/nas.sh`로 관리합니다.
+
+```bash
+# NAS에 SSH 접속 후, 리포지토리 폴더에서:
+git pull                   # 소스 업데이트
+./scripts/nas.sh update    # 재빌드 + 재시작
+./scripts/nas.sh status    # 상태 확인
+./scripts/nas.sh logs      # 로그 보기
+```
+
+시장 데이터 캐시(DuckDB)는 yfinance로 다시 채워지므로 백업 명령은 두지 않았습니다.
+
 ## UI에서 확인할 수 있는 항목
 
 - VAA / Inflation Compass / SPY 성과 비교 표

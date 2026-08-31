@@ -1,0 +1,17 @@
+services:
+  opt-portfolio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: opt-portfolio
+    ports:
+      - "9501:80"           # nginx (외부:내부)
+    volumes:
+      - portfolio_data:/app/.cache  # DuckDB 캐시 영속화 (config.py의 CACHE.DB_PATH 기준)
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Seoul
+
+volumes:
+  portfolio_data:
+    driver: local
